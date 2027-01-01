@@ -352,7 +352,7 @@ class TestReviewTabMeaningAnswer:
         """Issue #42: "son" used to pass for "soon" via fuzzy matching."""
         review_tab.current_item = {"ID": 1, "card_type": "meaning", "Meanings": "soon"}
         review_tab.item_dict = {}
-        mock_srs_app.current_reviews = [review_tab.current_item]
+        mock_srs_app.current_reviews.append(review_tab.current_item)
 
         review_tab.process_answer(answer, will_submit = False)
 
