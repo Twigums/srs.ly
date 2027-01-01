@@ -1,8 +1,11 @@
+import asyncio
 import pytest
-from unittest.mock import MagicMock, patch
+from collections import deque
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
-from src.discord_bot import Bot, AppState, romaji_to_kana
-from src.dataclasses import BotConfig, Colors
+from src.discord_bot import AppState
+from src.utils import romaji_to_kana
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +73,7 @@ class TestProcessAnswerReading:
 
     def _setup_reviews(self, bot, mock_srs_app, item_id=1):
         review = {"ID": item_id, "card_type": "reading"}
-        mock_srs_app.current_reviews = [review]
+        mock_srs_app.current_reviews = deque([review])
         mock_srs_app.current_index = 0
         bot.item_dict = {}
 
@@ -89,7 +92,7 @@ class TestProcessAnswerReading:
     def test_incorrect_reading_reappends_to_reviews(self, bot, mock_srs_app):
         self._set_reading_card(bot)
         review = {"ID": 1, "card_type": "reading"}
-        mock_srs_app.current_reviews = [review]
+        mock_srs_app.current_reviews = deque([review])
         mock_srs_app.current_index = 0
         bot.item_dict = {}
 
@@ -101,7 +104,7 @@ class TestProcessAnswerReading:
         """will_submit=True: even a wrong answer is recorded in item_dict (as 0)."""
         self._set_reading_card(bot)
         review = {"ID": 1, "card_type": "reading"}
-        mock_srs_app.current_reviews = [review]
+        mock_srs_app.current_reviews = deque([review])
         mock_srs_app.current_index = 0
         bot.item_dict = {}
 
@@ -124,7 +127,7 @@ class TestProcessAnswerMeaning:
 
     def _setup_reviews(self, bot, mock_srs_app, item_id=1):
         review = {"ID": item_id, "card_type": "meaning"}
-        mock_srs_app.current_reviews = [review]
+        mock_srs_app.current_reviews = deque([review])
         mock_srs_app.current_index = 0
         bot.item_dict = {}
 
@@ -163,7 +166,7 @@ class TestProcessAnswerCompletion:
         bot.current_card.readings = "たべる"
         bot.current_card.meanings = "to eat"
 
-        mock_srs_app.current_reviews = [{"ID": 42}]
+        mock_srs_app.current_reviews = deque([{"ID": 42}])
         mock_srs_app.current_index = 0
         # Simulate reading card already marked correct
         bot.item_dict = {42: [1]}
@@ -181,7 +184,7 @@ class TestProcessAnswerCompletion:
         bot.current_card.readings = "たべる"
         bot.current_card.meanings = "to eat"
 
-        mock_srs_app.current_reviews = [{"ID": 42}]
+        mock_srs_app.current_reviews = deque([{"ID": 42}])
         mock_srs_app.current_index = 0
         # [0, 1] means reading had a failure, then passed; now meaning passes
         bot.item_dict = {42: [0, 1]}
@@ -258,3 +261,57 @@ class TestWrongEmbed:
         field_values = [f.value for f in embed.fields]
         assert any("to drink" in v for v in field_values)
 
+
+
+# ---------------------------------------------------------------------------
+# on_message: "add" after a wrong answer
+# ---------------------------------------------------------------------------
+
+def _run(coro):
+    # a private loop: asyncio.run() would unset the main thread's loop for later tests
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
+class TestAddAfterWrongAnswer:
+    """Replying "add" to a wrong answer makes it a valid answer and counts the card as correct."""
+
+    def _answer_wrong_then_add(self, bot, mock_srs_app, item_dict):
+        channel = MagicMock()
+        channel.send = AsyncMock()
+        bot.state = AppState.RUNNING
+        bot.review_channel = channel
+        bot.current_card.card_type = "reading"
+        bot.current_card.review_type = "vocab"
+        bot.current_card.item_id = 1
+        bot.current_card.readings = "たべる"
+        bot.current_card.meanings = "to eat"
+        bot.item_dict = item_dict
+        mock_srs_app.current_reviews = deque([{"ID": 1}, {"ID": 2}])
+        mock_srs_app.get_current_item.return_value = None
+
+        # the wrong answer moves the card to the end of the queue
+        is_correct, _ = bot.process_answer("nomu", False)
+        assert is_correct is False
+        bot.showing_wrong_message = True
+
+        _run(bot.bot.on_message(SimpleNamespace(author = "someone", content = "add", channel = channel)))
+
+    def test_adds_the_answer_and_drops_the_wrong_card(self, bot, mock_srs_app):
+        self._answer_wrong_then_add(bot, mock_srs_app, {})
+
+        mock_srs_app.add_valid_response.assert_called_once_with(
+            "のむ", {"card_type": "reading", "ID": 1, "Readings": "たべる", "Meanings": "to eat"})
+        assert [card["ID"] for card in mock_srs_app.current_reviews] == [2]
+        assert bot.item_dict == {1: [1]}
+        assert bot.showing_wrong_message is False
+
+    def test_completes_the_item_when_the_other_card_was_right(self, bot, mock_srs_app):
+        self._answer_wrong_then_add(bot, mock_srs_app, {1: [1]})
+
+        mock_srs_app.update_review_item.assert_called_once_with(1, True)
+        mock_srs_app.update_review_session.assert_called_once()
+        assert 1 not in bot.item_dict
